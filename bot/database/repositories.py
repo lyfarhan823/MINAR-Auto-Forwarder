@@ -745,6 +745,74 @@ class JobsRepository:
             return_document=ReturnDocument.AFTER,
         )
 
+    async def requeue_for_retry(
+        self,
+        job_id: str,
+        *,
+        error: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Move an active (DOWNLOADING/UPLOADING/etc.) or failed job back to QUEUED for bounded auto-retry."""
+        return await self.col.find_one_and_update(
+            {
+                "job_id": job_id,
+                "stage": {"$nin": [JobStage.COMPLETED.value, JobStage.CANCELLED.value]},
+            },
+            {
+                "$set": {
+                    "stage": JobStage.QUEUED.value,
+                    "progress": 0.0,
+                    "error": error[:500] if error else None,
+                    "updated_at": utc_now(),
+                },
+                "$inc": {"retry_count": 1},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+
+    async def retry_all_failed(self) -> int:
+        res = await self.col.update_many(
+            {"stage": JobStage.FAILED.value},
+            {
+                "$set": {
+                    "stage": JobStage.QUEUED.value,
+                    "progress": 0.0,
+                    "error": None,
+                    "updated_at": utc_now(),
+                },
+                "$inc": {"retry_count": 1},
+            },
+        )
+        return res.modified_count
+
+    async def assign_channel_to_unmapped(
+        self,
+        anime_name: str,
+        channel_id: int,
+        aliases: Optional[list[str]] = None,
+    ) -> int:
+        """Assign destination_channel_id to any queued unmapped jobs matching the anime or aliases."""
+        norms = [normalize_anime_name(anime_name)]
+        if aliases:
+            norms.extend(normalize_anime_name(a) for a in aliases if a and a.strip())
+        norms = [n for n in set(norms) if n]
+        if not norms:
+            return 0
+        res = await self.col.update_many(
+            {
+                "stage": JobStage.QUEUED.value,
+                "destination_channel_id": None,
+                "anime_normalized": {"$in": norms},
+            },
+            {
+                "$set": {
+                    "destination_channel_id": int(channel_id),
+                    "anime_name": anime_name.strip(),
+                    "updated_at": utc_now(),
+                }
+            },
+        )
+        return res.modified_count
+
     async def cancel_job(self, job_id: str) -> Optional[dict[str, Any]]:
         return await self.col.find_one_and_update(
             {
@@ -767,6 +835,12 @@ class JobsRepository:
 
     async def clear_completed(self) -> int:
         res = await self.col.delete_many({"stage": JobStage.COMPLETED.value})
+        return res.deleted_count
+
+    async def clear_failed(self) -> int:
+        res = await self.col.delete_many(
+            {"stage": {"$in": [JobStage.FAILED.value, JobStage.CANCELLED.value]}}
+        )
         return res.deleted_count
 
     async def get_current(self) -> Optional[dict[str, Any]]:

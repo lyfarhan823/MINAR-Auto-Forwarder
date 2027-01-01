@@ -123,6 +123,29 @@ def make_button(
         return InlineKeyboardButton(text, **kwargs)
 
 
+def strip_button_styles(markup: Any) -> Any:
+    """Return a copy of InlineKeyboardMarkup without optional `style` attributes."""
+    if markup is None or not hasattr(markup, "inline_keyboard"):
+        return markup
+    from pyrogram.types import InlineKeyboardMarkup
+
+    rows = []
+    for row in markup.inline_keyboard:
+        clean_row = []
+        for btn in row:
+            kw: dict[str, Any] = {}
+            if getattr(btn, "url", None):
+                kw["url"] = btn.url
+            elif getattr(btn, "callback_data", None) is not None:
+                kw["callback_data"] = btn.callback_data
+            else:
+                clean_row.append(btn)
+                continue
+            clean_row.append(InlineKeyboardButton(btn.text, **kw))
+        rows.append(clean_row)
+    return InlineKeyboardMarkup(rows)
+
+
 def truncate_text(text: str, limit: int = 80) -> str:
     if len(text) <= limit:
         return text

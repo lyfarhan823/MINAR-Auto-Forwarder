@@ -10,7 +10,16 @@ from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import MessageNotModified, RPCError
 from pyrogram.types import InlineKeyboardMarkup, InputMediaPhoto, Message
 
+from bot.utils.formatting import strip_button_styles
+
 logger = logging.getLogger(__name__)
+
+_MAX_CAPTION_LEN = 1024
+
+
+def _is_button_style_error(exc: Exception) -> bool:
+    msg = str(exc).upper()
+    return any(tok in msg for tok in ("BUTTON_STYLE", "STYLE_INVALID", "STYLE", "BUTTON_TYPE"))
 
 
 async def send_or_edit_screen(
@@ -22,23 +31,26 @@ async def send_or_edit_screen(
     image: Optional[str] = None,
     edit: bool = False,
 ) -> Optional[Message]:
-    """Send a new screen or edit an existing message seamlessly (handles photo/text mismatch)."""
+    """Send a new screen or edit an existing message seamlessly (handles photo/text/caption limits)."""
+    can_use_photo = bool(image) and len(text) <= _MAX_CAPTION_LEN
+    target_has_photo = bool(getattr(target, "photo", None))
+
     if edit:
         try:
-            if image and target.photo:
+            if can_use_photo and target_has_photo:
                 return await target.edit_media(
                     media=InputMediaPhoto(media=image, caption=text),
                     reply_markup=reply_markup,
                 )
-            if target.photo and not image:
+            if target_has_photo and not image and len(text) <= _MAX_CAPTION_LEN:
                 return await target.edit_caption(caption=text, reply_markup=reply_markup)
-            if not target.photo and not image:
+            if not target_has_photo and not can_use_photo:
                 return await target.edit_text(
                     text=text,
                     reply_markup=reply_markup,
                     disable_web_page_preview=True,
                 )
-            # Switching between text and photo requires replacing the message.
+            # Switching between text and photo (or caption > 1024 chars) requires replacing the message.
             try:
                 await target.delete()
             except RPCError:
@@ -46,6 +58,20 @@ async def send_or_edit_screen(
         except MessageNotModified:
             return target
         except RPCError as exc:
+            if _is_button_style_error(exc) and reply_markup is not None:
+                plain_kb = strip_button_styles(reply_markup)
+                try:
+                    if not target_has_photo and not can_use_photo:
+                        return await target.edit_text(
+                            text=text,
+                            reply_markup=plain_kb,
+                            disable_web_page_preview=True,
+                        )
+                    if target_has_photo and len(text) <= _MAX_CAPTION_LEN:
+                        return await target.edit_caption(caption=text, reply_markup=plain_kb)
+                except RPCError:
+                    pass
+                reply_markup = plain_kb
             logger.debug("edit fallback triggered: %s", exc)
             try:
                 await target.delete()
@@ -53,7 +79,7 @@ async def send_or_edit_screen(
                 pass
 
     chat_id = target.chat.id
-    if image:
+    if can_use_photo:
         try:
             return await client.send_photo(
                 chat_id=chat_id,
@@ -62,14 +88,35 @@ async def send_or_edit_screen(
                 reply_markup=reply_markup,
             )
         except RPCError as exc:
+            if _is_button_style_error(exc) and reply_markup is not None:
+                reply_markup = strip_button_styles(reply_markup)
+                try:
+                    return await client.send_photo(
+                        chat_id=chat_id,
+                        photo=image,
+                        caption=text,
+                        reply_markup=reply_markup,
+                    )
+                except RPCError:
+                    pass
             logger.warning("Photo send failed (%s); falling back to text.", exc)
 
-    return await client.send_message(
-        chat_id=chat_id,
-        text=text,
-        reply_markup=reply_markup,
-        disable_web_page_preview=True,
-    )
+    try:
+        return await client.send_message(
+            chat_id=chat_id,
+            text=text,
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+        )
+    except RPCError as exc:
+        if _is_button_style_error(exc) and reply_markup is not None:
+            return await client.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_markup=strip_button_styles(reply_markup),
+                disable_web_page_preview=True,
+            )
+        raise
 
 
 async def extract_channel_ref(client: Client, message: Message) -> tuple[Optional[int], str, Optional[str]]:

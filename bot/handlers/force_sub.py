@@ -49,6 +49,10 @@ def register_force_sub_handlers(app: Client, ctx: AppContext) -> None:
     async def cmd_force(_client: Client, message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
         if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_FORCE_SUB):
+            await message.reply_text(
+                f"<blockquote>⚠ You do not have permission (<code>MANAGE_FORCE_SUB</code>).\n"
+                f"Your ID: <code>{uid}</code></blockquote>"
+            )
             return
         text, kb = await render_force_sub_menu(ctx)
         await message.reply_text(text, reply_markup=kb)

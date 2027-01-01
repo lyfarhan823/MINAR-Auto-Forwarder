@@ -109,6 +109,22 @@ class ProgressTracker:
             self.message_id = None
             await self._send_fallback(text, reply_markup=reply_markup)
         except RPCError as exc:
+            if reply_markup is not None and "STYLE" in str(exc).upper():
+                from bot.utils.formatting import strip_button_styles
+
+                try:
+                    await self.client.edit_message_text(
+                        chat_id=self.chat_id,
+                        message_id=self.message_id,
+                        text=text,
+                        reply_markup=strip_button_styles(reply_markup),
+                        disable_web_page_preview=True,
+                    )
+                    self._last_text = text
+                    self._last_edit_ts = time.monotonic()
+                    return
+                except RPCError:
+                    pass
             logger.debug("Progress edit ignored (%s): %s", self.chat_id, exc)
 
     async def _send_fallback(
@@ -127,8 +143,22 @@ class ProgressTracker:
             self.message_id = msg.id
             self._last_text = text
             self._last_edit_ts = time.monotonic()
-        except RPCError:
-            pass
+        except RPCError as exc:
+            if reply_markup is not None and "STYLE" in str(exc).upper():
+                from bot.utils.formatting import strip_button_styles
+
+                try:
+                    msg = await self.client.send_message(
+                        chat_id=self.chat_id,
+                        text=text,
+                        reply_markup=strip_button_styles(reply_markup),
+                        disable_web_page_preview=True,
+                    )
+                    self.message_id = msg.id
+                    self._last_text = text
+                    self._last_edit_ts = time.monotonic()
+                except RPCError:
+                    pass
 
     async def delete(self) -> None:
         if self.message_id is None:

@@ -6,12 +6,23 @@ from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardMarkup, Message
 
 from bot.context import AppContext
-from bot.database.models import Permission, normalize_anime_name
+from bot.database.models import Permission, normalize_anime_name, quality_sort_key
 from bot.handlers.common import verify_bot_channel_admin
 from bot.templates.file_store import render_anime_channel_saved
 from bot.templates.keyboards import anime_saved_keyboard, back_home_close_row
 from bot.utils.formatting import esc, handle_to_url, make_button
 from bot.utils.permissions import has_permission
+
+
+async def _deny_channel_perm(ctx: AppContext, message: Message) -> bool:
+    uid = message.from_user.id if message.from_user else 0
+    if await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_CHANNELS):
+        return False
+    await message.reply_text(
+        f"<blockquote>⚠ You do not have permission (<code>MANAGE_CHANNELS</code>).\n"
+        f"Your ID: <code>{uid}</code></blockquote>"
+    )
+    return True
 
 
 async def render_latest_text(ctx: AppContext, limit: int = 10) -> tuple[str, InlineKeyboardMarkup]:
@@ -30,18 +41,18 @@ async def render_latest_text(ctx: AppContext, limit: int = 10) -> tuple[str, Inl
         season = int(p.get("season", 1))
         episode = int(p.get("episode", 1))
         q_map = p.get("qualities") or {}
-        q_list = ", ".join(sorted(q_map.keys())) if q_map else "Soon"
+        ordered_q = sorted(q_map.keys(), key=quality_sort_key)
+        q_list = ", ".join(ordered_q) if ordered_q else "Soon"
         lines.append(
             f"▸ <b>{esc(title)}</b> — S{season:02d}E{episode:02d} [{esc(q_list)}]"
         )
-        # Provide quick deep-link button for the best/first available quality.
-        if q_map and ctx.bot_username:
-            first_q = sorted(q_map.keys())[-1]
-            token = q_map[first_q]
+        if ordered_q and ctx.bot_username:
+            best_q = ordered_q[-1]
+            token = q_map[best_q]
             buttons.append(
                 [
                     make_button(
-                        f"▸ {title[:26]} E{episode:02d} ({first_q})",
+                        f"▸ {title[:26]} E{episode:02d} ({best_q})",
                         url=f"https://t.me/{ctx.bot_username}?start={token}",
                     )
                 ]
@@ -105,9 +116,9 @@ def register_channel_handlers(app: Client, ctx: AppContext) -> None:
 
     @app.on_message(filters.command("set_main") & filters.private)
     async def cmd_set_main(_client: Client, message: Message) -> None:
-        uid = message.from_user.id if message.from_user else 0
-        if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_CHANNELS):
+        if await _deny_channel_perm(ctx, message):
             return
+        uid = message.from_user.id if message.from_user else 0
         parts = message.text.split(maxsplit=1) if message.text else []
         if len(parts) < 2:
             ctx.states.set(uid, "set_main_channel", "await_channel")
@@ -122,7 +133,10 @@ def register_channel_handlers(app: Client, ctx: AppContext) -> None:
         try:
             chat = await ctx.client.get_chat(target)
         except Exception as exc:
-            await message.reply_text(f"<blockquote>❌ Could not access channel: {esc(exc)}</blockquote>")
+            await message.reply_text(
+                f"<blockquote>❌ Could not access channel: {esc(exc)}\n"
+                "Tip: Add the bot as admin first, then forward a message from the channel.</blockquote>"
+            )
             return
         ok, msg = await verify_bot_channel_admin(ctx.client, chat.id, require_post=True, require_edit=True)
         if not ok:
@@ -138,8 +152,7 @@ def register_channel_handlers(app: Client, ctx: AppContext) -> None:
 
     @app.on_message(filters.command("get_main") & filters.private)
     async def cmd_get_main(_client: Client, message: Message) -> None:
-        uid = message.from_user.id if message.from_user else 0
-        if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_CHANNELS):
+        if await _deny_channel_perm(ctx, message):
             return
         settings = await ctx.repos.settings.get_all()
         cid = settings.get("main_channel_id")
@@ -147,17 +160,24 @@ def register_channel_handlers(app: Client, ctx: AppContext) -> None:
             await message.reply_text("<blockquote>ℹ No main channel is configured yet. Use /set_main.</blockquote>")
             return
         title = settings.get("main_channel_title") or str(cid)
+        extra = settings.get("main_channels") or []
+        extra_lines = ""
+        if len(extra) > 1:
+            extra_lines = "\n\n<b>Saved Main Channels:</b>\n" + "\n".join(
+                f"• {'⭐ ' if c.get('is_default') else ''}{esc(c.get('title'))} (<code>{c.get('chat_id')}</code>)"
+                for c in extra
+            )
         await message.reply_text(
             f"<blockquote>❖ <b>MAIN CHANNEL</b></blockquote>\n\n"
             f"<blockquote>▸ <b>Title :</b> {esc(title)}\n"
-            f"▸ <b>ID :</b> <code>{cid}</code></blockquote>"
+            f"▸ <b>ID :</b> <code>{cid}</code>{extra_lines}</blockquote>"
         )
 
     @app.on_message(filters.command("remove_main") & filters.private)
     async def cmd_remove_main(_client: Client, message: Message) -> None:
-        uid = message.from_user.id if message.from_user else 0
-        if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_CHANNELS):
+        if await _deny_channel_perm(ctx, message):
             return
+        uid = message.from_user.id if message.from_user else 0
         await ctx.repos.settings.update_many(
             {"main_channel_id": None, "main_channel_title": None}
         )
@@ -166,9 +186,9 @@ def register_channel_handlers(app: Client, ctx: AppContext) -> None:
 
     @app.on_message(filters.command("setchannel") & filters.private)
     async def cmd_setchannel(_client: Client, message: Message) -> None:
-        uid = message.from_user.id if message.from_user else 0
-        if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_CHANNELS):
+        if await _deny_channel_perm(ctx, message):
             return
+        uid = message.from_user.id if message.from_user else 0
         parts = message.text.split(maxsplit=1) if message.text else []
         if len(parts) < 2 or "|" not in parts[1]:
             ctx.states.set(uid, "add_anime_channel", "await_name")
@@ -190,7 +210,10 @@ def register_channel_handlers(app: Client, ctx: AppContext) -> None:
         try:
             chat = await ctx.client.get_chat(target)
         except Exception as exc:
-            await message.reply_text(f"<blockquote>❌ Could not access channel: {esc(exc)}</blockquote>")
+            await message.reply_text(
+                f"<blockquote>❌ Could not access channel: {esc(exc)}\n"
+                "Tip: Add bot as admin and forward a message from the channel using /setchannel.</blockquote>"
+            )
             return
         ok, msg = await verify_bot_channel_admin(ctx.client, chat.id, require_post=True, require_edit=False)
         if not ok:
@@ -202,44 +225,52 @@ def register_channel_handlers(app: Client, ctx: AppContext) -> None:
             channel_title=chat.title or anime_name,
             aliases=aliases,
         )
+        resumed = await ctx.repos.jobs.assign_channel_to_unmapped(anime_name, chat.id, aliases=aliases)
+        if resumed:
+            ctx.queue_worker.notify()
         await ctx.repos.activity_logs.log("ADD_ANIME_CHANNEL", uid, f"{anime_name} -> {chat.id}")
-        await message.reply_text(
-            render_anime_channel_saved(
-                anime_name=anime_name,
-                channel_title=chat.title or str(chat.id),
-                active=True,
-                aliases=aliases,
-            ),
-            reply_markup=anime_saved_keyboard(),
+        saved_text = render_anime_channel_saved(
+            anime_name=anime_name,
+            channel_title=chat.title or str(chat.id),
+            active=True,
+            aliases=aliases,
         )
+        if resumed:
+            saved_text += f"\n\n<blockquote>▶ Auto-resumed <b>{resumed}</b> unmapped job(s).</blockquote>"
+        await message.reply_text(saved_text, reply_markup=anime_saved_keyboard())
 
     @app.on_message(filters.command("listchannels") & filters.private)
     async def cmd_listchannels(_client: Client, message: Message) -> None:
-        uid = message.from_user.id if message.from_user else 0
-        if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_CHANNELS):
+        if await _deny_channel_perm(ctx, message):
             return
         items = await ctx.repos.anime_channels.list_all()
         if not items:
             await message.reply_text("<blockquote>ℹ No anime channel mappings saved yet.</blockquote>")
             return
-        lines = ["<blockquote>❖ <b>SAVED ANIME CHANNELS</b></blockquote>\n"]
-        for doc in items[:40]:
+        header = "<blockquote>❖ <b>SAVED ANIME CHANNELS</b></blockquote>\n"
+        chunk = header
+        for doc in items:
             status = "🟢" if doc.get("enabled", True) else "🔴"
             aliases = ", ".join(doc.get("aliases") or [])
             alias_str = f"\n   <i>Aliases:</i> {esc(aliases)}" if aliases else ""
-            lines.append(
-                f"{status} <b>{esc(doc['anime_name'])}</b> → <code>{doc['channel_id']}</code>{alias_str}"
-            )
-        await message.reply_text("\n".join(lines))
+            entry = f"\n{status} <b>{esc(doc['anime_name'])}</b> → <code>{doc['channel_id']}</code>{alias_str}"
+            if len(chunk) + len(entry) > 3800:
+                await message.reply_text(chunk)
+                chunk = entry.lstrip()
+            else:
+                chunk += entry
+        if chunk.strip():
+            await message.reply_text(chunk)
 
     @app.on_message(filters.command("delchannel") & filters.private)
     async def cmd_delchannel(_client: Client, message: Message) -> None:
-        uid = message.from_user.id if message.from_user else 0
-        if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_CHANNELS):
+        if await _deny_channel_perm(ctx, message):
             return
+        uid = message.from_user.id if message.from_user else 0
         parts = message.text.split(maxsplit=1) if message.text else []
         if len(parts) < 2:
-            await message.reply_text("Usage: <code>/delchannel Anime Name</code>")
+            ctx.states.set(uid, "del_anime_channel", "await_name")
+            await message.reply_text("Send the anime name to remove (or use <code>/delchannel Anime Name</code>):")
             return
         deleted = await ctx.repos.anime_channels.delete(parts[1].strip())
         if deleted:
@@ -250,8 +281,7 @@ def register_channel_handlers(app: Client, ctx: AppContext) -> None:
 
     @app.on_message(filters.command("invite") & filters.private)
     async def cmd_invite(_client: Client, message: Message) -> None:
-        uid = message.from_user.id if message.from_user else 0
-        if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_CHANNELS):
+        if await _deny_channel_perm(ctx, message):
             return
         parts = message.text.split(maxsplit=1) if message.text else []
         if len(parts) < 2 or "|" not in parts[1]:
@@ -268,8 +298,7 @@ def register_channel_handlers(app: Client, ctx: AppContext) -> None:
 
     @app.on_message(filters.command("unmapped") & filters.private)
     async def cmd_unmapped(_client: Client, message: Message) -> None:
-        uid = message.from_user.id if message.from_user else 0
-        if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_CHANNELS):
+        if await _deny_channel_perm(ctx, message):
             return
         items = await ctx.repos.unmapped.list_unresolved()
         if not items:
@@ -283,14 +312,18 @@ def register_channel_handlers(app: Client, ctx: AppContext) -> None:
                 f"▸ <b>{esc(item['anime_name'])}</b> S{item['season']:02d}E{item['episode']:02d} "
                 f"[{esc(item['quality'])}]\n   <code>{esc(jid)}</code>"
             )
-            rows.append([make_button(f"Map {item['anime_name'][:20]}", callback_data=f"unmap:pick:{jid}")])
+            rows.append(
+                [
+                    make_button(f"Map {item['anime_name'][:18]}", callback_data=f"unmap:pick:{jid}", style="primary"),
+                    make_button("✖", callback_data=f"job:cancel:{jid}", style="danger"),
+                ]
+            )
         rows.append(back_home_close_row("adm:anime"))
         await message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(rows))
 
     @app.on_message(filters.command("clearunmapped") & filters.private)
     async def cmd_clearunmapped(_client: Client, message: Message) -> None:
-        uid = message.from_user.id if message.from_user else 0
-        if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_CHANNELS):
+        if await _deny_channel_perm(ctx, message):
             return
         count = await ctx.repos.unmapped.clear_all()
         await message.reply_text(f"<blockquote>✓ Cleared {count} unmapped entry(ies).</blockquote>")

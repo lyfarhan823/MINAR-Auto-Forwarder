@@ -166,31 +166,63 @@ class QueueWorker:
         )
         current_stage = JobStage.DOWNLOADING
         job_dir: Optional[Path] = None
+        requested_by = int(job.get("requested_by") or self.config.owner_id)
 
         try:
+            logger.info(
+                "Claimed job %s: %s S%02dE%02d [%s] -> channel %s",
+                job_id,
+                anime_name,
+                season,
+                episode,
+                quality,
+                dest_channel_id,
+            )
             if not storage_channel_id:
-                raise RuntimeError(
-                    "File store channel is not configured. Set it in Admin Panel → File Store."
+                raise _ConfigRequiredError(
+                    "File store channel is not configured. Tap 'Set Storage Channel' below "
+                    "(or open /admin → File Store → Set Storage Channel)."
                 )
 
             free_bytes = get_free_disk_bytes(self.config.temp_dir)
             if free_bytes < min_free_mb * 1024 * 1024:
-                raise RuntimeError(
+                raise _NonRetryableJobError(
                     f"Insufficient temporary disk space ({free_bytes // (1024 * 1024)} MB free, "
                     f"need {min_free_mb} MB)."
                 )
 
             job_dir = ensure_job_dir(self.config.temp_dir, job_id)
 
-            await tracker.start(
-                render_stage_message(filename=filename, status="📥 Downloading", detail="Starting download...")
+            started_msg = await tracker.start(
+                render_stage_message(
+                    filename=filename, status="📥 Downloading", detail="Starting download..."
+                )
             )
+            if started_msg is None and tracker.message_id is None:
+                logger.warning(
+                    "Cannot post progress message in anime channel %s; falling back to requester PM %s.",
+                    dest_channel_id,
+                    requested_by,
+                )
+                tracker = ProgressTracker(
+                    self.client,
+                    chat_id=requested_by,
+                    interval=interval,
+                )
+                await tracker.start(
+                    render_stage_message(
+                        filename=filename,
+                        status="📥 Downloading",
+                        detail=f"Starting download (channel {dest_channel_id} not writable)...",
+                    )
+                )
+
             await self.repos.jobs.update_stage(
                 job_id,
                 JobStage.DOWNLOADING,
                 progress=0.0,
                 extra={
-                    "progress_chat_id": dest_channel_id,
+                    "progress_chat_id": tracker.chat_id,
                     "progress_message_id": tracker.message_id,
                 },
             )
@@ -199,8 +231,12 @@ class QueueWorker:
                 chat_id=int(job["source_chat_id"]),
                 message_ids=int(job["source_message_id"]),
             )
-            if not source_msg or source_msg.empty:
-                raise RuntimeError("Source video message no longer exists or is inaccessible.")
+            if isinstance(source_msg, list):
+                source_msg = source_msg[0] if source_msg else None
+            if not source_msg or getattr(source_msg, "empty", False):
+                raise _NonRetryableJobError(
+                    "Source video message no longer exists or is inaccessible."
+                )
 
             downloaded_path = await download_media_with_progress(
                 self.client,
@@ -213,6 +249,8 @@ class QueueWorker:
 
             if cancel_event.is_set():
                 raise asyncio.CancelledError()
+
+            logger.info("Job %s downloaded %s (%d bytes).", job_id, downloaded_path.name, downloaded_path.stat().st_size)
 
             # Inspect media using ffprobe.
             meta = await probe_media(downloaded_path)
@@ -246,6 +284,7 @@ class QueueWorker:
                     output_path = downloaded_path
                     out_name = sanitize_filename(filename)
                     out_meta = meta
+                    logger.info("Job %s skipping re-encode for %s (direct forward).", job_id, target_q)
                     await tracker.update(
                         render_stage_message(
                             filename=out_name,
@@ -255,6 +294,7 @@ class QueueWorker:
                         force=True,
                     )
                 else:
+                    logger.info("Job %s encoding to %s...", job_id, target_q)
                     output_path = job_dir / f"enc_{target_q}_{out_name}"
                     output_path = await encode_video_with_progress(
                         downloaded_path,
@@ -273,6 +313,12 @@ class QueueWorker:
                     )
                     out_meta = await probe_media(output_path)
 
+                out_size = output_path.stat().st_size
+                if out_size > 2000 * 1024 * 1024:
+                    raise _NonRetryableJobError(
+                        f"Output file is {out_size // (1024 * 1024)} MB, exceeding Telegram bot 2 GB upload limit."
+                    )
+
                 encoded_count += 1
                 thumb_path = await generate_thumbnail(
                     output_path, job_dir / f"thumb_{target_q}.jpg", duration=out_meta.duration
@@ -281,6 +327,7 @@ class QueueWorker:
                 # Uploading to private file-store channel.
                 current_stage = JobStage.UPLOADING
                 await self.repos.jobs.update_stage(job_id, JobStage.UPLOADING, progress=0.0)
+                logger.info("Job %s uploading %s to file store %s...", job_id, out_name, storage_channel_id)
 
                 caption_template = settings.get("file_caption_template") or "{filename}"
                 try:
@@ -348,15 +395,16 @@ class QueueWorker:
                     quality=target_q,
                     token=record["token"],
                 )
+                link = build_deep_link(self.post_manager.bot_username, record["token"])
                 if not linked:
-                    link = build_deep_link(self.post_manager.bot_username, record["token"])
-                    await self._notify_owner(
+                    await self._notify_users(
+                        {self.config.owner_id, requested_by},
                         "<blockquote>ℹ <b>MAIN POST NOT LINKED</b></blockquote>\n\n"
                         f"<blockquote>▸ <b>Anime :</b> {esc(anime_name)}\n"
                         f"▸ <b>Episode :</b> S{season:02d} E{episode:02d} [{esc(target_q)}]\n"
                         f"▸ <b>Link :</b> {esc(link)}\n\n"
                         "No matching main channel post was found. Send a photo banner to publish one "
-                        "and automatically attach quality buttons.</blockquote>"
+                        "and automatically attach quality buttons.</blockquote>",
                     )
 
                 # Delete encoded output file right after upload (keep source only if more qualities remain).
@@ -391,9 +439,22 @@ class QueueWorker:
             )
             await self.repos.activity_logs.log(
                 "JOB_COMPLETED",
-                int(job.get("requested_by", self.config.owner_id)),
+                requested_by,
                 f"{anime_name} S{season:02d}E{episode:02d} [{', '.join(run_qualities)}]",
             )
+            links_preview = "\n".join(
+                f"▸ {esc(build_deep_link(self.post_manager.bot_username, t))}"
+                for t in result_tokens
+            )
+            await self._notify_users(
+                {self.config.owner_id, requested_by},
+                "<blockquote>✅ <b>PROCESSING COMPLETED</b></blockquote>\n\n"
+                f"<blockquote>▸ <b>Anime :</b> {esc(anime_name)}\n"
+                f"▸ <b>Episode :</b> S{season:02d} E{episode:02d} [{esc(', '.join(run_qualities))}]\n"
+                f"▸ <b>Job ID :</b> <code>{esc(job_id)}</code>\n"
+                f"{links_preview}</blockquote>",
+            )
+            logger.info("Job %s completed successfully (%d file(s)).", job_id, len(result_tokens))
         except asyncio.CancelledError:
             if self._stop_event.is_set():
                 # Graceful shutdown: re-queue so it resumes cleanly after restart.
@@ -412,10 +473,21 @@ class QueueWorker:
             safe_reason = redact_string(str(exc), self.config.masked_secrets)
             logger.error("Job %s failed at %s: %s", job_id, current_stage.value, safe_reason)
             retries = int(job.get("retry_count", 0))
-            if retries < max_retries and current_stage in (JobStage.DOWNLOADING, JobStage.UPLOADING):
-                await self.repos.jobs.retry_job(job_id)
-                logger.info("Scheduled bounded auto-retry %d/%d for %s.", retries + 1, max_retries, job_id)
-                return
+            is_non_retryable = isinstance(exc, (_ConfigRequiredError, _NonRetryableJobError))
+            if (
+                not is_non_retryable
+                and retries < max_retries
+                and current_stage in (JobStage.DOWNLOADING, JobStage.UPLOADING)
+            ):
+                requeued = await self.repos.jobs.requeue_for_retry(job_id, error=safe_reason)
+                if requeued is not None:
+                    logger.info(
+                        "Scheduled bounded auto-retry %d/%d for %s.",
+                        retries + 1,
+                        max_retries,
+                        job_id,
+                    )
+                    return
 
             await self.repos.jobs.update_stage(
                 job_id, JobStage.FAILED, error=safe_reason[:500]
@@ -428,25 +500,73 @@ class QueueWorker:
                 reason=safe_reason,
                 job_id=job_id,
             )
-            fail_kb = build_failed_keyboard(job_id)
-            await tracker.update(fail_text, reply_markup=fail_kb, force=True)
-            await self._notify_owner(fail_text, reply_markup=fail_kb)
+            if isinstance(exc, _ConfigRequiredError):
+                from pyrogram.types import InlineKeyboardMarkup
+                from bot.utils.formatting import make_button
+
+                fail_kb = InlineKeyboardMarkup(
+                    [
+                        [make_button("▸ Set Storage Channel", callback_data="fsmenu:set", style="primary")],
+                        [
+                            make_button("↻ RETRY", callback_data=f"job:retry:{job_id}", style="success"),
+                            make_button("✖ CANCEL", callback_data=f"job:cancel:{job_id}", style="danger"),
+                        ],
+                    ]
+                )
+            else:
+                fail_kb = build_failed_keyboard(job_id)
+
+            if tracker.message_id is not None:
+                await tracker.update(fail_text, reply_markup=fail_kb, force=True)
+            await self._notify_users({self.config.owner_id, requested_by}, fail_text, reply_markup=fail_kb)
         finally:
             self._cancel_events.pop(job_id, None)
             self._active_job_id = None
             if job_dir is not None:
                 cleanup_job_dir(self.config.temp_dir, job_id)
 
+    async def _notify_users(
+        self,
+        user_ids: set[int],
+        text: str,
+        reply_markup: Any = None,
+    ) -> None:
+        from bot.utils.formatting import strip_button_styles
+
+        for uid in user_ids:
+            if not uid:
+                continue
+            try:
+                await self.client.send_message(
+                    chat_id=int(uid),
+                    text=text,
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                )
+            except RPCError as exc:
+                if reply_markup is not None and "STYLE" in str(exc).upper():
+                    try:
+                        await self.client.send_message(
+                            chat_id=int(uid),
+                            text=text,
+                            reply_markup=strip_button_styles(reply_markup),
+                            disable_web_page_preview=True,
+                        )
+                        continue
+                    except RPCError:
+                        pass
+                logger.warning("Could not notify user %s: %s", uid, exc)
+
     async def _notify_owner(self, text: str, reply_markup: Any = None) -> None:
-        try:
-            await self.client.send_message(
-                chat_id=self.config.owner_id,
-                text=text,
-                reply_markup=reply_markup,
-                disable_web_page_preview=True,
-            )
-        except RPCError as exc:
-            logger.warning("Could not notify owner: %s", exc)
+        await self._notify_users({self.config.owner_id}, text, reply_markup=reply_markup)
+
+
+class _NonRetryableJobError(RuntimeError):
+    """Error caused by missing/invalid media or resources — do not auto-retry."""
+
+
+class _ConfigRequiredError(_NonRetryableJobError):
+    """Error caused by missing bot configuration (e.g. file store channel not set)."""
 
 
 def downloaded_by_ext(path: Path) -> str:

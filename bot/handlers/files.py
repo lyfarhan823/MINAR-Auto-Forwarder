@@ -19,6 +19,7 @@ def register_file_handlers(app: Client, ctx: AppContext) -> None:
     async def cmd_genlink(_client: Client, message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
         if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_FILE_STORE):
+            await message.reply_text(f"<blockquote>⚠ Permission required (<code>MANAGE_FILE_STORE</code>). Your ID: <code>{uid}</code></blockquote>")
             return
         reply = message.reply_to_message
         if not reply or not (reply.video or reply.document):
@@ -35,11 +36,20 @@ def register_file_handlers(app: Client, ctx: AppContext) -> None:
             await message.reply_text("<blockquote>❌ Configure File Store channel first in Admin Panel → File Store.</blockquote>")
             return
 
-        copied = await ctx.client.copy_message(
-            chat_id=int(storage_id),
-            from_chat_id=reply.chat.id,
-            message_id=reply.id,
-        )
+        try:
+            copied = await ctx.client.copy_message(
+                chat_id=int(storage_id),
+                from_chat_id=reply.chat.id,
+                message_id=reply.id,
+            )
+            if not copied:
+                raise RuntimeError("Telegram did not return a copied message.")
+        except Exception as exc:
+            await message.reply_text(
+                f"<blockquote>❌ Failed to store file in channel <code>{storage_id}</code>: {esc(exc)}</blockquote>"
+            )
+            return
+
         media = reply.video or reply.document
         filename = getattr(media, "file_name", None) or f"file_{reply.id}.mkv"
         parsed = parse_media_metadata(filename, reply.caption or "")
@@ -72,6 +82,7 @@ def register_file_handlers(app: Client, ctx: AppContext) -> None:
     async def cmd_batch(_client: Client, message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
         if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_FILE_STORE):
+            await message.reply_text(f"<blockquote>⚠ Permission required (<code>MANAGE_FILE_STORE</code>). Your ID: <code>{uid}</code></blockquote>")
             return
         parts = message.text.split(maxsplit=1) if message.text else []
         if len(parts) < 2 or "|" not in parts[1]:
@@ -93,6 +104,8 @@ def register_file_handlers(app: Client, ctx: AppContext) -> None:
                 ep_start, ep_end = (int(x.strip()) for x in ep_part.split("-", 1))
             else:
                 ep_start = ep_end = int(ep_part)
+            if ep_start > ep_end:
+                ep_start, ep_end = ep_end, ep_start
         except ValueError:
             await message.reply_text("<blockquote>❌ Season and episode range must be numeric.</blockquote>")
             return
@@ -125,20 +138,27 @@ def register_file_handlers(app: Client, ctx: AppContext) -> None:
     async def cmd_files(_client: Client, message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
         if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_FILE_STORE):
+            await message.reply_text(f"<blockquote>⚠ Permission required (<code>MANAGE_FILE_STORE</code>). Your ID: <code>{uid}</code></blockquote>")
             return
         parts = message.text.split(maxsplit=1) if message.text else []
         query = parts[1].strip() if len(parts) > 1 else ""
-        items = await ctx.repos.file_store.search(query, limit=15)
+        items = await ctx.repos.file_store.search(query, limit=25)
         if not items:
             await message.reply_text("<blockquote>ℹ No matching files in the store.</blockquote>")
             return
-        lines = ["<blockquote>❖ <b>FILE STORE</b></blockquote>\n"]
+        chunk = "<blockquote>❖ <b>FILE STORE</b></blockquote>\n"
         for f in items:
             status = "🟢" if (f.get("available", True) and not f.get("revoked")) else "🔴"
             link = build_deep_link(ctx.bot_username, f["token"])
-            lines.append(
-                f"{status} <b>{esc(f['anime_name'][:24])}</b> S{f['season']:02d}E{f['episode']:02d} "
+            entry = (
+                f"\n{status} <b>{esc(f['anime_name'][:24])}</b> S{f['season']:02d}E{f['episode']:02d} "
                 f"[{esc(f['quality'])}] ({format_bytes(f.get('file_size'))})\n"
                 f"   <code>{esc(f['token'])}</code> • {esc(link)}"
             )
-        await message.reply_text("\n".join(lines), disable_web_page_preview=True)
+            if len(chunk) + len(entry) > 3800:
+                await message.reply_text(chunk, disable_web_page_preview=True)
+                chunk = entry.lstrip()
+            else:
+                chunk += entry
+        if chunk.strip():
+            await message.reply_text(chunk, disable_web_page_preview=True)

@@ -50,6 +50,7 @@ def register_start_handlers(app: Client, ctx: AppContext) -> None:
     async def cmd_start(_client: Client, message: Message) -> None:
         user = message.from_user
         if user:
+            ctx.states.clear(user.id)
             await ctx.repos.users.upsert(user.id, user.first_name, user.username)
 
         parts = message.text.split(maxsplit=1) if message.text else []

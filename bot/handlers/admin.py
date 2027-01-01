@@ -116,11 +116,39 @@ async def render_settings_screen(ctx: AppContext) -> tuple[str, InlineKeyboardMa
     return text, kb
 
 
+async def render_admins_screen(ctx: AppContext) -> tuple[str, InlineKeyboardMarkup]:
+    admins = await ctx.repos.admins.list_all()
+    lines = [
+        "<blockquote>❖ <b>BOT ADMINISTRATORS</b></blockquote>\n",
+        f"👑 <b>Owner :</b> <code>{ctx.config.owner_id}</code>",
+    ]
+    rows = []
+    for a in admins:
+        aid = int(a["user_id"])
+        enabled = bool(a.get("enabled", True))
+        st = "🟢" if enabled else "🔴"
+        perms = ", ".join(a.get("permissions") or [])
+        lines.append(f"{st} <code>{aid}</code> — {esc(perms)}")
+        rows.append(
+            [
+                make_button(f"{st} {aid}", callback_data=f"admm:tog:{aid}"),
+                make_button("🗑 Remove", callback_data=f"admm:rm:{aid}", style="danger"),
+            ]
+        )
+    lines.append("\n<i>Use /addadmin USER_ID [perm1,perm2] or /deladmin USER_ID</i>")
+    rows.append(back_home_close_row("adm:menu"))
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
 def register_admin_handlers(app: Client, ctx: AppContext) -> None:
     @app.on_message(filters.command("admin") & filters.private)
     async def cmd_admin(_client: Client, message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
+        ctx.states.clear(uid)
         if not await is_admin(uid, ctx.config.owner_id, ctx.repos):
+            await message.reply_text(
+                f"<blockquote>⚠ Admin access required.\nYour Telegram ID: <code>{uid}</code></blockquote>"
+            )
             return
         await message.reply_text(
             admin_main_menu_text(),
@@ -131,6 +159,7 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
     async def cmd_stats(_client: Client, message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
         if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.VIEW_STATISTICS):
+            await message.reply_text(f"<blockquote>⚠ Permission required (<code>VIEW_STATISTICS</code>). Your ID: <code>{uid}</code></blockquote>")
             return
         text, kb = await render_stats_screen(ctx)
         await message.reply_text(text, reply_markup=kb)
@@ -139,6 +168,7 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
     async def cmd_users(_client: Client, message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
         if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.VIEW_STATISTICS):
+            await message.reply_text(f"<blockquote>⚠ Permission required (<code>VIEW_STATISTICS</code>). Your ID: <code>{uid}</code></blockquote>")
             return
         total = await ctx.repos.users.count()
         active_7d = await ctx.repos.users.count_recent(7)
@@ -152,6 +182,7 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
     async def cmd_images(_client: Client, message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
         if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_IMAGES):
+            await message.reply_text(f"<blockquote>⚠ Permission required (<code>MANAGE_IMAGES</code>). Your ID: <code>{uid}</code></blockquote>")
             return
         await message.reply_text(
             "<blockquote>❖ <b>IMAGE SETTINGS</b></blockquote>\n\n"
@@ -163,7 +194,9 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
     async def cmd_settings(_client: Client, message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
         if not is_owner(uid, ctx.config.owner_id):
-            await message.reply_text("<blockquote>⚠ Only the bot owner can change global settings.</blockquote>")
+            await message.reply_text(
+                f"<blockquote>⚠ Only the bot owner can change global settings.\nYour ID: <code>{uid}</code></blockquote>"
+            )
             return
         text, kb = await render_settings_screen(ctx)
         await message.reply_text(text, reply_markup=kb)
@@ -172,6 +205,7 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
     async def cmd_addadmin(_client: Client, message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
         if not is_owner(uid, ctx.config.owner_id):
+            await message.reply_text("<blockquote>⚠ Owner only command.</blockquote>")
             return
         parts = message.text.split(maxsplit=2) if message.text else []
         if len(parts) < 2 or not parts[1].strip().isdigit():
@@ -190,6 +224,13 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
             perms = list(ALL_PERMISSIONS)
         await ctx.repos.admins.add_or_update(target_id, added_by=uid, permissions=perms)
         await ctx.repos.activity_logs.log("ADD_ADMIN", uid, f"Added {target_id}: {','.join(perms)}")
+        try:
+            from pyrogram.types import BotCommandScopeChat
+            from bot.main import ADMIN_COMMANDS
+
+            await ctx.client.set_bot_commands(ADMIN_COMMANDS, scope=BotCommandScopeChat(target_id))
+        except Exception:
+            pass
         await message.reply_text(
             f"<blockquote>✓ <b>ADMIN ADDED</b></blockquote>\n\n"
             f"<blockquote>▸ <b>User ID :</b> <code>{target_id}</code>\n"
@@ -200,6 +241,7 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
     async def cmd_deladmin(_client: Client, message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
         if not is_owner(uid, ctx.config.owner_id):
+            await message.reply_text("<blockquote>⚠ Owner only command.</blockquote>")
             return
         parts = message.text.split(maxsplit=1) if message.text else []
         if len(parts) < 2 or not parts[1].strip().isdigit():
@@ -209,6 +251,13 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
         removed = await ctx.repos.admins.remove(target_id)
         if removed:
             await ctx.repos.activity_logs.log("DEL_ADMIN", uid, f"Removed {target_id}")
+            try:
+                from pyrogram.types import BotCommandScopeChat
+                from bot.main import PUBLIC_COMMANDS
+
+                await ctx.client.set_bot_commands(PUBLIC_COMMANDS, scope=BotCommandScopeChat(target_id))
+            except Exception:
+                pass
             await message.reply_text(f"<blockquote>✓ Removed admin <code>{target_id}</code>.</blockquote>")
         else:
             await message.reply_text("<blockquote>⚠ Admin not found.</blockquote>")
@@ -217,22 +266,16 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
     async def cmd_admins(_client: Client, message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
         if not is_owner(uid, ctx.config.owner_id):
+            await message.reply_text("<blockquote>⚠ Owner only command.</blockquote>")
             return
-        admins = await ctx.repos.admins.list_all()
-        lines = [
-            "<blockquote>❖ <b>BOT ADMINISTRATORS</b></blockquote>\n",
-            f"👑 <b>Owner :</b> <code>{ctx.config.owner_id}</code>",
-        ]
-        for a in admins:
-            st = "🟢" if a.get("enabled", True) else "🔴"
-            perms = ", ".join(a.get("permissions") or [])
-            lines.append(f"{st} <code>{a['user_id']}</code> — {esc(perms)}")
-        await message.reply_text("\n".join(lines))
+        text, kb = await render_admins_screen(ctx)
+        await message.reply_text(text, reply_markup=kb)
 
     @app.on_message(filters.command("backup") & filters.private)
     async def cmd_backup(_client: Client, message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
         if not is_owner(uid, ctx.config.owner_id):
+            await message.reply_text("<blockquote>⚠ Owner only command.</blockquote>")
             return
         settings = await ctx.repos.settings.get_all()
         anime_channels = await ctx.repos.anime_channels.list_all()
@@ -379,16 +422,19 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
                         channel_title=title,
                         aliases=aliases,
                     )
+                    resumed = await ctx.repos.jobs.assign_channel_to_unmapped(anime_name, cid, aliases=aliases)
+                    if resumed:
+                        ctx.queue_worker.notify()
                     ctx.states.clear(uid)
-                    await message.reply_text(
-                        render_anime_channel_saved(
-                            anime_name=anime_name,
-                            channel_title=title,
-                            active=True,
-                            aliases=aliases,
-                        ),
-                        reply_markup=anime_saved_keyboard(),
+                    saved_text = render_anime_channel_saved(
+                        anime_name=anime_name,
+                        channel_title=title,
+                        active=True,
+                        aliases=aliases,
                     )
+                    if resumed:
+                        saved_text += f"\n\n<blockquote>▶ Auto-resumed <b>{resumed}</b> unmapped job(s).</blockquote>"
+                    await message.reply_text(saved_text, reply_markup=anime_saved_keyboard())
                     return
 
             if action == "add_anime_alias":
@@ -607,11 +653,20 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
                     copied = await ctx.client.copy_message(
                         chat_id=int(storage_id), from_chat_id=message.chat.id, message_id=message.id
                     )
+                    if not copied:
+                        await message.reply_text(
+                            f"<blockquote>❌ Failed to store replacement in channel <code>{storage_id}</code>.</blockquote>"
+                        )
+                        return
                     media = message.video or message.document
+                    copied_media = copied.video or copied.document
+                    if not copied_media:
+                        await message.reply_text("<blockquote>❌ Stored message has no media payload.</blockquote>")
+                        return
                     replaced = await ctx.repos.file_store.replace(
                         state.data["token"],
-                        file_id=(copied.video or copied.document).file_id,
-                        file_unique_id=(copied.video or copied.document).file_unique_id,
+                        file_id=copied_media.file_id,
+                        file_unique_id=copied_media.file_unique_id,
                         storage_channel_id=copied.chat.id,
                         storage_message_id=copied.id,
                         filename=getattr(media, "file_name", None) or "video.mkv",
@@ -636,6 +691,11 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
                 copied = await ctx.client.copy_message(
                     chat_id=int(storage_id), from_chat_id=message.chat.id, message_id=message.id
                 )
+                if not copied:
+                    await message.reply_text(
+                        f"<blockquote>❌ Failed to store file in channel <code>{storage_id}</code>.</blockquote>"
+                    )
+                    return
                 media = message.video or message.document
                 filename = getattr(media, "file_name", None) or f"file_{message.id}.mkv"
                 parsed = parse_media_metadata(filename, message.caption or "")
