@@ -116,20 +116,21 @@ def file_store_menu_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 make_button("▸ Change Storage Channel", callback_data="fsmenu:set"),
+                make_button("✓ Test Storage Perms", callback_data="fsmenu:test"),
+            ],
+            [
                 make_button("▸ File Search", callback_data="fsmenu:search"),
-            ],
-            [
                 make_button("▸ Stored Files", callback_data="fsmenu:list"),
+            ],
+            [
                 make_button("▸ Generate Link", callback_data="fsmenu:genlink"),
-            ],
-            [
                 make_button("▸ Replace File", callback_data="fsmenu:replace"),
-                make_button("▸ Delete File", callback_data="fsmenu:delete"),
             ],
             [
+                make_button("▸ Delete File", callback_data="fsmenu:delete"),
                 make_button("▸ Auto Delete Time", callback_data="fsmenu:autodel"),
-                make_button("▸ Batches", callback_data="fsmenu:batches"),
             ],
+            [make_button("▸ Batches", callback_data="fsmenu:batches")],
             back_home_close_row("adm:menu"),
         ]
     )

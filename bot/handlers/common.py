@@ -119,39 +119,135 @@ async def send_or_edit_screen(
         raise
 
 
-async def extract_channel_ref(client: Client, message: Message) -> tuple[Optional[int], str, Optional[str]]:
-    """Extract (channel_id, title, username) from a forwarded channel message or ID/username text."""
-    # Check forwarded message metadata (supports Pyrogram 2.x / Kurigram / Pyrofork).
-    fwd_chat = getattr(message, "forward_from_chat", None)
-    if fwd_chat is not None:
-        return int(fwd_chat.id), (fwd_chat.title or str(fwd_chat.id)), getattr(fwd_chat, "username", None)
+async def extract_channel_ref_detailed(
+    client: Client,
+    message: Message,
+) -> tuple[Optional[int], str, Optional[str], str]:
+    """Extract (channel_id, title, username, error_reason) from a forwarded post, link, @username, or ID."""
+    import re
 
+    from pyrogram.enums import MessageOriginType
+
+    # 1. Modern Pyrogram/Kurigram `forward_origin` (avoids deprecation warnings & handles groups cleanly).
     fwd_origin = getattr(message, "forward_origin", None)
     if fwd_origin is not None:
-        origin_chat = getattr(fwd_origin, "chat", None)
+        origin_chat = getattr(fwd_origin, "chat", None) or getattr(fwd_origin, "sender_chat", None)
         if origin_chat is not None:
-            return int(origin_chat.id), (origin_chat.title or str(origin_chat.id)), getattr(origin_chat, "username", None)
+            return (
+                int(origin_chat.id),
+                (getattr(origin_chat, "title", None) or str(origin_chat.id)),
+                getattr(origin_chat, "username", None),
+                "",
+            )
+        origin_type = getattr(fwd_origin, "type", None)
+        if origin_type in (MessageOriginType.USER, MessageOriginType.HIDDEN_USER):
+            return (
+                None,
+                "",
+                None,
+                "That forwarded message came from a user or hidden sender, not a channel. "
+                "Forward a post directly from the channel itself, or send the channel ID / link.",
+            )
+    else:
+        # Legacy Pyrogram 2.0 fallback if forward_origin attribute does not exist.
+        fwd_chat = getattr(message, "forward_from_chat", None)
+        if fwd_chat is not None:
+            return (
+                int(fwd_chat.id),
+                (getattr(fwd_chat, "title", None) or str(fwd_chat.id)),
+                getattr(fwd_chat, "username", None),
+                "",
+            )
 
-    raw = (message.text or "").strip()
+    raw = (message.text or message.caption or "").strip()
     if not raw:
-        return None, "", None
+        return (
+            None,
+            "",
+            None,
+            "No channel ID, username, link, or forwarded channel message found.",
+        )
 
-    token = raw.split()[0]
-    target: Any = token
-    if token.lstrip("-").isdigit():
-        target = int(token)
-    elif token.startswith("https://t.me/"):
-        slug = token.split("https://t.me/", 1)[1].split("?", 1)[0].strip("/")
-        if slug.startswith("+") or slug.startswith("joinchat/"):
-            return None, "", None
-        target = f"@{slug}"
+    token = raw.split()[0].strip()
+    candidates: list[Any] = []
 
-    try:
-        chat = await client.get_chat(target)
-        return int(chat.id), (chat.title or str(chat.id)), getattr(chat, "username", None)
-    except RPCError as exc:
-        logger.warning("Could not resolve channel %r: %s", target, exc)
-        return None, "", None
+    # https://t.me/c/1234567890/5 -> -1001234567890
+    private_link = re.match(r"^(?:https?://)?t\.me/c/(\d+)(?:/\d+)?", token, re.IGNORECASE)
+    if private_link:
+        candidates.append(int(f"-100{private_link.group(1)}"))
+    else:
+        public_link = re.match(r"^(?:https?://)?t\.me/([A-Za-z0-9_]{4,})(?:/\d+)?", token, re.IGNORECASE)
+        if public_link:
+            slug = public_link.group(1)
+            if slug.lower() in ("joinchat", "addlist", "s"):
+                return (
+                    None,
+                    "",
+                    None,
+                    "Private invite links cannot resolve a channel ID. "
+                    "Add the bot as admin in the channel and forward any post from it.",
+                )
+            candidates.append(f"@{slug}")
+        elif token.startswith("+"):
+            return (
+                None,
+                "",
+                None,
+                "Private invite links cannot resolve a channel ID. "
+                "Add the bot as admin in the channel and forward any post from it.",
+            )
+        elif token.lstrip("-").isdigit():
+            num = int(token)
+            candidates.append(num)
+            if num > 0 and not str(num).startswith("100"):
+                candidates.append(int(f"-100{num}"))
+        elif token.startswith("@") and len(token) >= 4:
+            candidates.append(token)
+        elif re.match(r"^[A-Za-z][A-Za-z0-9_]{4,}$", token):
+            candidates.append(f"@{token}")
+        else:
+            return (
+                None,
+                "",
+                None,
+                f"Unrecognized channel format: {token}. Send a forwarded channel post, "
+                "-100... channel ID, @username, or t.me/c/... post link.",
+            )
+
+    last_err = ""
+    for target in candidates:
+        try:
+            chat = await client.get_chat(target)
+            if chat is None:
+                last_err = f"Channel {target} returned empty."
+                continue
+            return (
+                int(chat.id),
+                (getattr(chat, "title", None) or str(chat.id)),
+                getattr(chat, "username", None),
+                "",
+            )
+        except Exception as exc:
+            last_err = str(exc)
+            logger.warning("Could not resolve channel %r: %s", target, exc)
+
+    # Helpful actionable explanation for Telegram/MTProto PEER_ID_INVALID on fresh bot sessions.
+    hint = ""
+    upper = last_err.upper()
+    if any(k in upper for k in ("PEER_ID_INVALID", "PEER ID INVALID", "CHANNEL_INVALID", "CHANNEL_PRIVATE")):
+        hint = (
+            " (Bot hasn't seen this private channel yet — add the bot as Admin, "
+            "then FORWARD any post from that channel right here instead of typing the ID.)"
+        )
+    elif "USERNAME_NOT_OCCUPIED" in upper or "USERNAME_INVALID" in upper:
+        hint = " (Check the channel @username spelling.)"
+    return None, "", None, f"Could not access channel: {last_err}{hint}"
+
+
+async def extract_channel_ref(client: Client, message: Message) -> tuple[Optional[int], str, Optional[str]]:
+    """Backwards-compatible 3-tuple wrapper around extract_channel_ref_detailed."""
+    cid, title, username, _ = await extract_channel_ref_detailed(client, message)
+    return cid, title, username
 
 
 async def verify_bot_channel_admin(
@@ -161,22 +257,38 @@ async def verify_bot_channel_admin(
     require_post: bool = True,
     require_edit: bool = True,
 ) -> tuple[bool, str]:
-    """Verify the bot is an admin in the channel with required permissions."""
+    """Verify the bot is an admin in the channel/group with required permissions."""
+    from pyrogram.enums import ChatType
+
     try:
         me = await client.get_me()
+        chat = await client.get_chat(int(channel_id))
         member = await client.get_chat_member(int(channel_id), me.id)
-    except RPCError as exc:
-        return False, f"Cannot access channel ({exc}). Add the bot as an admin first."
+    except Exception as exc:
+        err = str(exc)
+        upper = err.upper()
+        extra = ""
+        if any(k in upper for k in ("PEER_ID_INVALID", "PEER ID INVALID", "CHANNEL_PRIVATE", "CHANNEL_INVALID")):
+            extra = " Make sure the bot is added as Administrator in that channel, then forward a message from it."
+        return False, f"Cannot access channel ({err}).{extra}"
 
     status = getattr(member, "status", None)
     if status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
-        return False, "Bot is not an administrator in that channel."
+        return (
+            False,
+            f"Bot is not an administrator in that channel (current status: {status}). "
+            "Add the bot as Admin and try again.",
+        )
+
+    chat_type = getattr(chat, "type", None) if chat is not None else None
+    is_broadcast_channel = chat_type == ChatType.CHANNEL or chat_type is None
 
     privileges = getattr(member, "privileges", None)
-    if privileges is not None and status != ChatMemberStatus.OWNER:
-        if require_post and not getattr(privileges, "can_post_messages", True):
+    if is_broadcast_channel and privileges is not None and status != ChatMemberStatus.OWNER:
+        # Use explicit `is False` check because unset/None differs from denied across Telegram types.
+        if require_post and getattr(privileges, "can_post_messages", None) is False:
             return False, "Bot lacks 'Post Messages' permission in that channel."
-        if require_edit and not getattr(privileges, "can_edit_messages", True):
+        if require_edit and getattr(privileges, "can_edit_messages", None) is False:
             return False, "Bot lacks 'Edit Messages' permission in that channel."
 
     return True, "Permissions verified."

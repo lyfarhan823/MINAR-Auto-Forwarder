@@ -13,7 +13,7 @@ from pyrogram.types import InlineKeyboardMarkup, Message
 from bot.context import AppContext
 from bot.database.models import ALL_PERMISSIONS, JobStage, Permission
 from bot.handlers.channels import _save_main_channel
-from bot.handlers.common import extract_channel_ref, verify_bot_channel_admin
+from bot.handlers.common import extract_channel_ref_detailed, verify_bot_channel_admin
 from bot.services.anime_matcher import parse_media_metadata
 from bot.services.file_store import build_deep_link
 from bot.services.system_monitor import get_system_stats
@@ -310,7 +310,7 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
         [
             "start", "help", "about", "latest", "channels", "admin", "upload",
             "queue", "current", "pause", "resume", "retry", "cancel",
-            "set_main", "get_main", "remove_main", "setchannel", "listchannels",
+            "set_main", "get_main", "remove_main", "set_storage", "setchannel", "listchannels",
             "delchannel", "invite", "unmapped", "clearunmapped", "genlink",
             "batch", "files", "users", "force", "images", "settings", "stats",
             "addadmin", "deladmin", "admins", "backup",
@@ -328,50 +328,67 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
         action = state.action
         step = state.step
         text = (message.text or "").strip()
+        logger.info("Wizard input from %s: action=%s step=%s", uid, action, step)
 
         try:
             if action == "set_main_channel":
-                cid, title, username = await extract_channel_ref(ctx.client, message)
+                cid, title, username, err = await extract_channel_ref_detailed(ctx.client, message)
                 if not cid:
                     await message.reply_text(
-                        "<blockquote>❌ Could not resolve channel. Send a numeric ID or forward a message.</blockquote>",
+                        f"<blockquote>❌ {esc(err)}</blockquote>",
                         reply_markup=cancel_wizard_keyboard("adm:main"),
                     )
                     return
                 ok, reason = await verify_bot_channel_admin(ctx.client, cid, require_post=True, require_edit=True)
                 if not ok:
-                    await message.reply_text(f"<blockquote>❌ {esc(reason)}</blockquote>", reply_markup=cancel_wizard_keyboard("adm:main"))
+                    await message.reply_text(
+                        f"<blockquote>❌ <b>{esc(title)}</b> (<code>{cid}</code>)\n\n{esc(reason)}</blockquote>",
+                        reply_markup=cancel_wizard_keyboard("adm:main"),
+                    )
                     return
                 await _save_main_channel(ctx, cid, title, username, uid)
                 ctx.states.clear(uid)
                 await message.reply_text(
                     f"<blockquote>✓ <b>MAIN CHANNEL SAVED</b></blockquote>\n\n"
-                    f"<blockquote>▸ <b>Channel :</b> {esc(title)}\n▸ <b>ID :</b> <code>{cid}</code></blockquote>",
+                    f"<blockquote>▸ <b>Channel :</b> {esc(title)}\n▸ <b>ID :</b> <code>{cid}</code>\n"
+                    f"▸ <b>Status :</b> Verified ✓</blockquote>",
                     reply_markup=InlineKeyboardMarkup([back_home_close_row("adm:main")]),
                 )
                 return
 
             if action == "set_storage_channel":
-                cid, title, _ = await extract_channel_ref(ctx.client, message)
+                cid, title, _, err = await extract_channel_ref_detailed(ctx.client, message)
                 if not cid:
                     await message.reply_text(
-                        "<blockquote>❌ Could not resolve storage channel.</blockquote>",
+                        f"<blockquote>❌ {esc(err)}</blockquote>",
                         reply_markup=cancel_wizard_keyboard("adm:store"),
                     )
                     return
                 ok, reason = await verify_bot_channel_admin(ctx.client, cid, require_post=True, require_edit=False)
                 if not ok:
-                    await message.reply_text(f"<blockquote>❌ {esc(reason)}</blockquote>", reply_markup=cancel_wizard_keyboard("adm:store"))
+                    await message.reply_text(
+                        f"<blockquote>❌ <b>{esc(title)}</b> (<code>{cid}</code>)\n\n{esc(reason)}</blockquote>",
+                        reply_markup=cancel_wizard_keyboard("adm:store"),
+                    )
                     return
                 await ctx.repos.settings.update_many(
                     {"file_store_channel_id": cid, "file_store_channel_title": title}
                 )
                 await ctx.repos.activity_logs.log("SET_STORAGE_CHANNEL", uid, f"{title} ({cid})")
                 ctx.states.clear(uid)
+                ctx.queue_worker.notify()
+                failed_list = await ctx.repos.jobs.list_by_stages([JobStage.FAILED.value], limit=5)
+                rows = []
+                extra_note = ""
+                if failed_list:
+                    extra_note = f"\n▸ <b>Failed Jobs Ready :</b> {len(failed_list)}"
+                    rows.append([make_button("↻ Retry All Failed Jobs", callback_data="q:retry_all", style="success")])
+                rows.append(back_home_close_row("adm:store"))
                 await message.reply_text(
                     f"<blockquote>✓ <b>FILE STORE CHANNEL SAVED</b></blockquote>\n\n"
-                    f"<blockquote>▸ <b>Channel :</b> {esc(title)}\n▸ <b>ID :</b> <code>{cid}</code></blockquote>",
-                    reply_markup=InlineKeyboardMarkup([back_home_close_row("adm:store")]),
+                    f"<blockquote>▸ <b>Channel :</b> {esc(title)}\n▸ <b>ID :</b> <code>{cid}</code>\n"
+                    f"▸ <b>Status :</b> Verified ✓{extra_note}</blockquote>",
+                    reply_markup=InlineKeyboardMarkup(rows),
                 )
                 return
 
@@ -384,18 +401,25 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
                     state.step = "await_channel"
                     await message.reply_text(
                         "<blockquote>❖ <b>ADD ANIME CHANNEL</b></blockquote>\n\n"
-                        "▸ Send Channel ID or Forward a Channel Message:",
+                        "▸ Send Channel ID, <code>@username</code>, <code>t.me/c/...</code> link, "
+                        "or <b>forward a post</b> from the channel:",
                         reply_markup=cancel_wizard_keyboard("adm:anime"),
                     )
                     return
                 if step == "await_channel":
-                    cid, title, _ = await extract_channel_ref(ctx.client, message)
+                    cid, title, _, err = await extract_channel_ref_detailed(ctx.client, message)
                     if not cid:
-                        await message.reply_text("<blockquote>❌ Invalid channel. Forward a message or send numeric ID.</blockquote>")
+                        await message.reply_text(
+                            f"<blockquote>❌ {esc(err)}</blockquote>",
+                            reply_markup=cancel_wizard_keyboard("adm:anime"),
+                        )
                         return
                     ok, reason = await verify_bot_channel_admin(ctx.client, cid, require_post=True, require_edit=False)
                     if not ok:
-                        await message.reply_text(f"<blockquote>❌ {esc(reason)}</blockquote>")
+                        await message.reply_text(
+                            f"<blockquote>❌ <b>{esc(title)}</b> (<code>{cid}</code>)\n\n{esc(reason)}</blockquote>",
+                            reply_markup=cancel_wizard_keyboard("adm:anime"),
+                        )
                         return
                     state.data["channel_id"] = cid
                     state.data["channel_title"] = title
@@ -472,13 +496,19 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
 
             if action == "map_unmapped_job":
                 job_id = state.data["job_id"]
-                cid, title, _ = await extract_channel_ref(ctx.client, message)
+                cid, title, _, err = await extract_channel_ref_detailed(ctx.client, message)
                 if not cid:
-                    await message.reply_text("<blockquote>❌ Invalid channel. Forward a message or send numeric ID.</blockquote>")
+                    await message.reply_text(
+                        f"<blockquote>❌ {esc(err)}</blockquote>",
+                        reply_markup=cancel_wizard_keyboard("adm:anime"),
+                    )
                     return
                 ok, reason = await verify_bot_channel_admin(ctx.client, cid, require_post=True, require_edit=False)
                 if not ok:
-                    await message.reply_text(f"<blockquote>❌ {esc(reason)}</blockquote>")
+                    await message.reply_text(
+                        f"<blockquote>❌ <b>{esc(title)}</b> (<code>{cid}</code>)\n\n{esc(reason)}</blockquote>",
+                        reply_markup=cancel_wizard_keyboard("adm:anime"),
+                    )
                     return
                 job = await ctx.repos.jobs.get(job_id)
                 if not job:
@@ -522,9 +552,12 @@ def register_admin_handlers(app: Client, ctx: AppContext) -> None:
 
             if action == "add_force_sub":
                 if step == "await_channel":
-                    cid, title, username = await extract_channel_ref(ctx.client, message)
+                    cid, title, username, err = await extract_channel_ref_detailed(ctx.client, message)
                     if not cid:
-                        await message.reply_text("<blockquote>❌ Invalid channel. Forward a message or send numeric ID.</blockquote>")
+                        await message.reply_text(
+                            f"<blockquote>❌ {esc(err)}</blockquote>",
+                            reply_markup=cancel_wizard_keyboard("adm:fsub"),
+                        )
                         return
                     state.data["channel_id"] = cid
                     state.data["name"] = title

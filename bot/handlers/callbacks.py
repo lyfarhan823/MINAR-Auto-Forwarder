@@ -211,6 +211,9 @@ def register_callback_handlers(app: Client, ctx: AppContext) -> None:
                 return
 
             if data == "mc:set":
+                if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_CHANNELS):
+                    await _safe_answer(query, "Missing permission.", show_alert=True)
+                    return
                 ctx.states.set(uid, "set_main_channel", "await_channel")
                 await _safe_answer(query)
                 if msg:
@@ -218,8 +221,11 @@ def register_callback_handlers(app: Client, ctx: AppContext) -> None:
                         ctx.client,
                         msg,
                         "<blockquote>❖ <b>SET MAIN CHANNEL</b></blockquote>\n\n"
-                        "Send the numeric <code>channel_id</code>, <code>@username</code>, "
-                        "or forward any message from the main channel.",
+                        "1. Add this bot as <b>Admin</b> (Post &amp; Edit Messages).\n"
+                        "2. Then send ANY one of:\n"
+                        "▸ <b>Forward a post</b> from the main channel <i>(best for private channels)</i>\n"
+                        "▸ Post link: <code>https://t.me/c/1234567890/1</code>\n"
+                        "▸ <code>@username</code> or <code>-100xxxxxxxxxx</code>",
                         reply_markup=cancel_wizard_keyboard("adm:main"),
                         edit=True,
                     )
@@ -370,6 +376,9 @@ def register_callback_handlers(app: Client, ctx: AppContext) -> None:
                 return
 
             if data == "fsmenu:set":
+                if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_FILE_STORE):
+                    await _safe_answer(query, "Missing permission.", show_alert=True)
+                    return
                 ctx.states.set(uid, "set_storage_channel", "await_channel")
                 await _safe_answer(query)
                 if msg:
@@ -377,10 +386,23 @@ def register_callback_handlers(app: Client, ctx: AppContext) -> None:
                         ctx.client,
                         msg,
                         "<blockquote>❖ <b>SET STORAGE CHANNEL</b></blockquote>\n\n"
-                        "Forward any message from your private storage channel or send its numeric ID.",
+                        "1. Add this bot as <b>Admin</b> (Post Messages).\n"
+                        "2. Then send ANY one of:\n"
+                        "▸ <b>Forward a post</b> from your private storage channel <i>(best!)</i>\n"
+                        "▸ Post link: <code>https://t.me/c/1234567890/1</code>\n"
+                        "▸ <code>@username</code> or <code>-100xxxxxxxxxx</code>",
                         reply_markup=cancel_wizard_keyboard("adm:store"),
                         edit=True,
                     )
+                return
+
+            if data == "fsmenu:test":
+                cid = await ctx.repos.settings.get("file_store_channel_id")
+                if not cid:
+                    await _safe_answer(query, "No storage channel set yet.", show_alert=True)
+                    return
+                ok, reason = await verify_bot_channel_admin(ctx.client, int(cid), require_post=True, require_edit=False)
+                await _safe_answer(query, reason[:195], show_alert=True)
                 return
 
             if data == "fsmenu:view":

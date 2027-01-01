@@ -50,6 +50,7 @@ ADMIN_COMMANDS = PUBLIC_COMMANDS + [
     BotCommand("set_main", "Set main channel"),
     BotCommand("get_main", "View main channel"),
     BotCommand("remove_main", "Remove main channel"),
+    BotCommand("set_storage", "Set file-store channel"),
     BotCommand("setchannel", "Add anime channel"),
     BotCommand("listchannels", "List anime channels"),
     BotCommand("delchannel", "Remove anime channel"),

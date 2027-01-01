@@ -124,30 +124,78 @@ def register_channel_handlers(app: Client, ctx: AppContext) -> None:
             ctx.states.set(uid, "set_main_channel", "await_channel")
             await message.reply_text(
                 "<blockquote>❖ <b>SET MAIN CHANNEL</b></blockquote>\n\n"
-                "Send the numeric <code>channel_id</code>, <code>@username</code>, "
-                "or <b>forward any message</b> from the main channel."
+                "1. Add this bot as <b>Admin</b> (Post &amp; Edit Messages).\n"
+                "2. Then send ANY one of:\n"
+                "▸ <b>Forward a post</b> from the main channel <i>(best for private channels)</i>\n"
+                "▸ Post link: <code>https://t.me/c/1234567890/1</code>\n"
+                "▸ <code>@username</code> or <code>-100xxxxxxxxxx</code>",
+                reply_markup=InlineKeyboardMarkup([[make_button("✖ Cancel", callback_data="wiz:cancel:adm:main", style="danger")]]),
             )
             return
-        raw = parts[1].strip()
-        target = int(raw) if raw.lstrip("-").isdigit() else raw
-        try:
-            chat = await ctx.client.get_chat(target)
-        except Exception as exc:
-            await message.reply_text(
-                f"<blockquote>❌ Could not access channel: {esc(exc)}\n"
-                "Tip: Add the bot as admin first, then forward a message from the channel.</blockquote>"
-            )
+        from bot.handlers.common import extract_channel_ref_detailed
+
+        fake_msg = message
+        fake_msg.text = parts[1].strip()
+        cid, title, username, err = await extract_channel_ref_detailed(ctx.client, fake_msg)
+        if not cid:
+            await message.reply_text(f"<blockquote>❌ {esc(err)}</blockquote>")
             return
-        ok, msg = await verify_bot_channel_admin(ctx.client, chat.id, require_post=True, require_edit=True)
+        ok, msg = await verify_bot_channel_admin(ctx.client, cid, require_post=True, require_edit=True)
         if not ok:
-            await message.reply_text(f"<blockquote>❌ {esc(msg)}</blockquote>")
+            await message.reply_text(f"<blockquote>❌ <b>{esc(title)}</b> (<code>{cid}</code>)\n\n{esc(msg)}</blockquote>")
             return
-        await _save_main_channel(ctx, chat.id, chat.title or str(chat.id), getattr(chat, "username", None), uid)
+        await _save_main_channel(ctx, cid, title, username, uid)
         await message.reply_text(
             f"<blockquote>✓ <b>MAIN CHANNEL SAVED</b></blockquote>\n\n"
-            f"<blockquote>▸ <b>Channel :</b> {esc(chat.title)}\n"
-            f"▸ <b>ID :</b> <code>{chat.id}</code>\n"
-            f"▸ <b>Status :</b> Verified</blockquote>"
+            f"<blockquote>▸ <b>Channel :</b> {esc(title)}\n"
+            f"▸ <b>ID :</b> <code>{cid}</code>\n"
+            f"▸ <b>Status :</b> Verified ✓</blockquote>"
+        )
+
+    @app.on_message(filters.command("set_storage") & filters.private)
+    async def cmd_set_storage(_client: Client, message: Message) -> None:
+        uid = message.from_user.id if message.from_user else 0
+        if not await has_permission(uid, ctx.config.owner_id, ctx.repos, Permission.MANAGE_FILE_STORE):
+            await message.reply_text(
+                f"<blockquote>⚠ Permission required (<code>MANAGE_FILE_STORE</code>).\n"
+                f"Your ID: <code>{uid}</code></blockquote>"
+            )
+            return
+        parts = message.text.split(maxsplit=1) if message.text else []
+        if len(parts) < 2:
+            ctx.states.set(uid, "set_storage_channel", "await_channel")
+            await message.reply_text(
+                "<blockquote>❖ <b>SET STORAGE CHANNEL</b></blockquote>\n\n"
+                "1. Add this bot as <b>Admin</b> (Post Messages).\n"
+                "2. Then send ANY one of:\n"
+                "▸ <b>Forward a post</b> from your private storage channel <i>(best!)</i>\n"
+                "▸ Post link: <code>https://t.me/c/1234567890/1</code>\n"
+                "▸ <code>@username</code> or <code>-100xxxxxxxxxx</code>",
+                reply_markup=InlineKeyboardMarkup([[make_button("✖ Cancel", callback_data="wiz:cancel:adm:store", style="danger")]]),
+            )
+            return
+        from bot.handlers.common import extract_channel_ref_detailed
+
+        fake_msg = message
+        fake_msg.text = parts[1].strip()
+        cid, title, _, err = await extract_channel_ref_detailed(ctx.client, fake_msg)
+        if not cid:
+            await message.reply_text(f"<blockquote>❌ {esc(err)}</blockquote>")
+            return
+        ok, msg = await verify_bot_channel_admin(ctx.client, cid, require_post=True, require_edit=False)
+        if not ok:
+            await message.reply_text(f"<blockquote>❌ <b>{esc(title)}</b> (<code>{cid}</code>)\n\n{esc(msg)}</blockquote>")
+            return
+        await ctx.repos.settings.update_many(
+            {"file_store_channel_id": cid, "file_store_channel_title": title}
+        )
+        await ctx.repos.activity_logs.log("SET_STORAGE_CHANNEL", uid, f"{title} ({cid})")
+        ctx.queue_worker.notify()
+        await message.reply_text(
+            f"<blockquote>✓ <b>FILE STORE CHANNEL SAVED</b></blockquote>\n\n"
+            f"<blockquote>▸ <b>Channel :</b> {esc(title)}\n"
+            f"▸ <b>ID :</b> <code>{cid}</code>\n"
+            f"▸ <b>Status :</b> Verified ✓</blockquote>"
         )
 
     @app.on_message(filters.command("get_main") & filters.private)
