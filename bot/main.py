@@ -21,9 +21,11 @@ from bot.handlers import register_all_handlers
 from bot.services.auto_delete import AutoDeleteWorker
 from bot.services.encoder import ffmpeg_available
 from bot.services.file_store import FileStoreService
+from bot.services.health_server import HealthServer, get_render_port
 from bot.services.post_manager import PostManager
 from bot.services.queue import QueueWorker
 from bot.services.state_manager import StateManager
+from bot.services.system_monitor import get_system_stats
 from bot.utils.logging import setup_logging
 
 logger = logging.getLogger("minar.main")
@@ -111,6 +113,26 @@ async def run() -> None:
     if not ffmpeg_available():
         logger.warning("FFmpeg/FFprobe not found on PATH. Encoding will fail until installed.")
 
+    state_holder: dict[str, object] = {"ready": False, "bot": None, "active_job": None}
+
+    queue_worker_ref: list[QueueWorker] = []
+
+    def _health_status() -> dict[str, object]:
+        stats = get_system_stats(config.temp_dir)
+        active = queue_worker_ref[0].active_job_id if queue_worker_ref else None
+        return {
+            "ready": state_holder["ready"],
+            "bot": state_holder["bot"],
+            "active_job": active or "idle",
+            "uptime_seconds": round(stats.uptime_seconds, 1),
+        }
+
+    health_server: HealthServer | None = None
+    render_port = get_render_port()
+    if render_port is not None:
+        health_server = HealthServer(port=render_port, status_provider=_health_status)
+        await health_server.start()
+
     db = Database(config.database_url)
     database = await db.connect()
     await ensure_indexes(database)
@@ -124,6 +146,7 @@ async def run() -> None:
     states = StateManager()
     auto_delete = AutoDeleteWorker(app, repos)
     queue_worker = QueueWorker(app, repos, config, file_store_service, post_manager)
+    queue_worker_ref.append(queue_worker)
 
     ctx = AppContext(
         config=config,
@@ -156,6 +179,8 @@ async def run() -> None:
         me = await app.get_me()
         ctx.bot_username = (me.username or "").lstrip("@")
         post_manager.set_bot_username(ctx.bot_username)
+        state_holder["bot"] = ctx.bot_username
+        state_holder["ready"] = True
         logger.info("MINAR authenticated as @%s (id=%s)", ctx.bot_username, me.id)
 
         await _register_bot_commands(app, config.owner_id, repos)
@@ -165,6 +190,7 @@ async def run() -> None:
         await stop_event.wait()
     finally:
         logger.info("Shutting down background workers...")
+        state_holder["ready"] = False
         await queue_worker.stop()
         await auto_delete.stop()
         try:
@@ -172,6 +198,8 @@ async def run() -> None:
         except Exception:
             pass
         await db.close()
+        if health_server is not None:
+            await health_server.stop()
         logger.info("MINAR stopped cleanly.")
 
 
